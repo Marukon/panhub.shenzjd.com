@@ -44,6 +44,26 @@ function parseSSEEventBlock(raw: string): ParsedSSEEvent | null {
   return { event, data };
 }
 
+/** 解析搜索接口非 2xx 响应体里的拒绝原因（createError.data: { code, message }） */
+async function readDenyInfo(resp: Response): Promise<{
+  code?: string;
+  message?: string;
+  statusMessage?: string;
+}> {
+  try {
+    const body = (await resp.json()) as any;
+    const data = body?.data ?? {};
+    return {
+      code: typeof data.code === "string" ? data.code : undefined,
+      message: typeof data.message === "string" ? data.message : undefined,
+      statusMessage:
+        typeof body?.statusMessage === "string" ? body.statusMessage : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
 export function useSearch() {
   const state = ref({
     loading: false,
@@ -54,6 +74,18 @@ export function useSearch() {
     elapsedMs: 0,
     total: 0,
     merged: {} as MergedLinks,
+    /**
+     * 「首批新结果还没到」标记（对齐官方站 2026-11-25）。
+     *
+     * loading 承担了两件事：①整体搜索还在跑（控制「继续」按钮、耗时显示）
+     * ②首批结果还没到（控制遮罩）。而 chunk 是逐批到达的（线上首批 ≈0.7s，
+     * done 要等最慢的 urldb ≈2.2s），用 loading 盖遮罩会让内容明明已经渲染
+     * 好了还被蒙层挡着。
+     *
+     * 语义：true = 屏幕上是上一轮旧结果（或骨架屏），该盖；false = 新结果已经
+     * 至少到过一批，遮罩必须撤（后续 chunk 继续增量追加即可）。
+     */
+    awaitingFirstChunk: false,
   });
 
   let searchSeq = 0;
@@ -94,6 +126,7 @@ export function useSearch() {
     state.value.elapsedMs = 0;
     state.value.total = 0;
     state.value.merged = {};
+    state.value.awaitingFirstChunk = false;
   }
 
   /**
@@ -114,10 +147,10 @@ export function useSearch() {
 
     const params: Record<string, string | number | undefined> = { kw: keyword };
     if (cat) params.cat = cat;
-    // 匿名票据（对齐官方站 2026-09-24 访客准入）：建连前拼在 URL 上（流式连接
-    // 不能靠 401 重试补票）。拿不到 → 不带，服务端对无票访客按策略放行（fail-open）
+    // 匿名票据（对齐官方站 2026-09-24 访客准入）：建连前拿到票，走**请求头**
+    // 传给服务端（2026-11-30 起不再拼在 URL 上——票进了 URL 就会被 nginx/CDN
+    // 访问日志抄走）。拿不到 → 不带，服务端对无票访客按策略放行（fail-open）
     const anonTicket = await getAnonTicketSafe().catch(() => null);
-    if (anonTicket) params.at = anonTicket;
     if (maxResults != null && maxResults > 0) params.maxResults = maxResults;
     // 断点续跑：回传已完成任务索引，服务端只跑未搜过的
     if (completedTaskGidx.size > 0) {
@@ -135,15 +168,37 @@ export function useSearch() {
         signal: controller.signal,
         // 跨域 + 通配 CORS，必须 omit；认证只靠 Authorization 头
         credentials: "omit",
-        headers: { accept: "text/event-stream", ...authHeaders() },
+        headers: {
+          accept: "text/event-stream",
+          ...authHeaders(),
+          ...(anonTicket ? { "x-anon-ticket": anonTicket } : {}),
+        },
       });
 
       if (resp.status === 401) {
         onAuthRequired?.();
         return;
       }
+      if (resp.status === 429) {
+        // 对齐官方站 2026-12-21：明确告知已达上限，绝不显示空结果或含糊的
+        //「搜索失败」。后端在 data.message 里给出具体原因（频控/日配额等）
+        const info = await readDenyInfo(resp);
+        state.value.error = info.message || "你已经达到搜索上限，请稍后再试";
+        return;
+      }
       if (!resp.ok) {
-        state.value.error = `搜索服务暂时不可用（${resp.status}），请稍后重试`;
+        // 对齐官方站 2026-12-21：403 区分「被拉黑」（后端 data.message）/
+        // 匿名票据刷新 / 其它拒绝，直接告诉用户原因，不再统一报服务不可用
+        if (resp.status === 403) {
+          const info = await readDenyInfo(resp);
+          const fallback =
+            info.statusMessage === "anon ticket required"
+              ? "请刷新页面后重试"
+              : "你已经被拉黑，请关注公众号联系站长";
+          state.value.error = info.message || fallback;
+        } else {
+          state.value.error = "搜索失败，请稍后重试";
+        }
         return;
       }
       if (!resp.body) {
@@ -181,6 +236,10 @@ export function useSearch() {
                   ? payload.merged
                   : mergeMergedByType(currentMerged, payload.merged);
                 freshSearch = false;
+                // 首批新结果已落地（对齐官方站 2026-11-25）：立刻撤遮罩，
+                // 让用户看着结果继续往上长。空 merged 同样要撤——那说明屏幕上
+                // 留的是上一个关键词的旧结果，露骨架屏比盖着旧结果更诚实
+                state.value.awaitingFirstChunk = false;
                 state.value.merged = currentMerged;
                 state.value.total = countMerged(currentMerged);
               }
@@ -201,6 +260,8 @@ export function useSearch() {
                 state.value.merged = currentMerged;
               }
               freshSearch = false;
+              // 流已结束（2026-11-25）：无论前面有没有 chunk，遮罩都该撤了
+              state.value.awaitingFirstChunk = false;
               // total 始终按前端真实数据重算，避免数字被服务端快照覆盖变小
               state.value.total = countMerged(currentMerged);
 
@@ -237,6 +298,9 @@ export function useSearch() {
     } finally {
       const idx = activeControllers.indexOf(controller);
       if (idx >= 0) activeControllers.splice(idx, 1);
+      // 兜底（2026-11-25）：401 / 网络异常 / 主动 abort 等所有提前返回的路径
+      // 都不能让遮罩永久盖着——否则用户会卡在「正在搜索新内容」上出不来
+      state.value.awaitingFirstChunk = false;
     }
   }
 
@@ -260,6 +324,9 @@ export function useSearch() {
     state.value.searched = true;
     state.value.elapsedMs = 0;
     state.value.deepLoading = false;
+    // 遮罩只在「首批新结果到达前」盖（2026-11-25）：现在屏幕上是上一轮的旧
+    // 结果，必须挡住；chunk 一到就撤（见 runStream 的 chunk 分支）
+    state.value.awaitingFirstChunk = true;
     freshSearch = true;
     completedTaskGidx.clear();
     autoPausedAtLimit.value = false;
@@ -314,6 +381,7 @@ export function useSearch() {
     total: computed(() => state.value.total),
     merged: computed(() => state.value.merged),
     hasResults: computed(() => Object.keys(state.value.merged).length > 0),
+    awaitingFirstChunk: computed(() => state.value.awaitingFirstChunk),
     autoPausedAtLimit: computed(() => autoPausedAtLimit.value),
     performSearch,
     continueSearch,

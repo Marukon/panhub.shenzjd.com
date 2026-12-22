@@ -23,10 +23,22 @@
           :href="link"
           target="_blank"
           rel="noopener">
-          <img :src="imageUrl" :alt="imageHint || title || '公告图片'" loading="lazy" @error="onImageError" />
+          <img
+            :src="imageUrl"
+            :alt="imageHint || title || '公告图片'"
+            loading="eager"
+            fetchpriority="high"
+            decoding="async"
+            @error="onImageError" />
         </a>
         <div v-else-if="imageUrl && !imageFailed" class="nm-figure">
-          <img :src="imageUrl" :alt="imageHint || title || '公告图片'" loading="lazy" @error="onImageError" />
+          <img
+            :src="imageUrl"
+            :alt="imageHint || title || '公告图片'"
+            loading="eager"
+            fetchpriority="high"
+            decoding="async"
+            @error="onImageError" />
         </div>
 
         <p v-if="imageHint && imageUrl && !imageFailed" class="nm-hint">{{ imageHint }}</p>
@@ -49,6 +61,7 @@
  */
 import { onBeforeUnmount, onMounted, ref } from "vue";
 import { apiGet } from "../api/client";
+import { safeUrl } from "../utils/safeUrl";
 
 const DISMISS_KEY_PREFIX = "panhub:notice-popup-dismissed:v";
 /** 稍作延迟，避免首屏打开时立刻被弹窗抢焦点 */
@@ -84,15 +97,28 @@ onMounted(async () => {
 
   title.value = data.title || "";
   text.value = data.text || "";
-  imageUrl.value = data.imageUrl || "";
+  imageUrl.value = safeUrl(data.imageUrl);
   imageHint.value = data.imageHint || "";
-  link.value = data.link || "";
+  link.value = safeUrl(data.link);
   buttonText.value = data.buttonText || "我知道了";
   currentVersion.value = Number(data.version) || 0;
 
   try {
     if (localStorage.getItem(`${DISMISS_KEY_PREFIX}${currentVersion.value}`)) return;
   } catch {}
+
+  /**
+   * LCP 预热（2026-12-10）：弹窗故意延迟 SHOW_DELAY_MS 才出现（不抢首屏焦点），
+   * 但它的配图在移动端就是 LCP 元素——图片原先 loading="lazy"，必须等弹窗渲染
+   * 之后浏览器才开始请求，LCP 于是被钉死在「800ms 延迟 + 接口往返 + 图片下载」
+   * 之后。这里在确定要弹（未被标记已读）的当下就把图请求发出去，等弹窗真正
+   * 出现时图已在 HTTP 缓存里；显示时机不变，只是提前下载。
+   */
+  if (imageUrl.value) {
+    const preload = new Image();
+    preload.fetchPriority = "high";
+    preload.src = imageUrl.value;
+  }
 
   showTimer = setTimeout(() => {
     visible.value = true;
